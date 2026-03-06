@@ -29,4 +29,4 @@ def download_raw_deputes():
         return None
 
 # Lancer la récupération
-download_raw_deputes()
+#download_raw_deputes()

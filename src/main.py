@@ -8,10 +8,18 @@ import yt_dlp
 from pathlib import Path
 from lxml import etree
 
+import csv
+# ==========================================
+# 1. RECUPERATION DES FONCTIONS
+# ==========================================
+from download_deputes_list import download_raw_deputes
+from enrich_manual_database import enrich_dataset_with_ordered_speakers
+from video_download import download_single_wav
+from segmentation import extract_timestamps_from_xml, process_audio_to_chunks, build_sincnet_dataset
 # ==========================================
 # 1. CONFIGURATION DES CHEMINS
 # ==========================================
-ROOT_DIR = Path(r"C:\Users\noara\OneDrive\Documents\3I\ProjetNN")
+ROOT_DIR = Path(r"C:\Users\noara\OneDrive\Documents\3I\ProjetNN")  # A CHANGER !!!!! 
 RAW_DIR = ROOT_DIR / "data" / "raw"
 PROCESSED_DIR = ROOT_DIR / "data" / "processed"
 AUDIO_RAW_DIR = RAW_DIR / "audio"
@@ -36,115 +44,114 @@ def initialisation_environnement():
     AUDIO_RAW_DIR.mkdir(parents=True, exist_ok=True)
     print("✅ Dossiers créés.")
 
-def recuperer_referentiel_deputes():
-    """Télécharge la liste brute des députés."""
-    print(f"📡 Téléchargement des députés...")
-    try:
-        response = requests.get(URL_LISTE_DEPUTES, timeout=20)
-        response.raise_for_status()
-        with open(FILE_DEPUTES_RAW, 'wb') as f:
-            f.write(response.content)
-        print(f"✅ Référentiel sauvegardé.")
-    except Exception as e:
-        print(f"❌ Erreur députés : {e}")
-
-def extraire_donnees_seance(uid):
-    """Analyse le XML pour extraire les orateurs et métadonnées."""
-    url = f"https://www.assemblee-nationale.fr/dyn/opendata/{uid}.xml"
-    try:
-        r = requests.get(url, timeout=15)
-        r.raise_for_status()
-        tree = etree.parse(io.BytesIO(r.content))
+def get_metadata_safely(filepath):
+    """Lit le CSV de manière robuste pour récupérer l'UID et l'URL."""
+    metadata = []
+    with open(filepath, 'r', encoding='utf-8-sig') as f:
+        first_line = f.readline()
+        sep = ';' if ';' in first_line else ','
+        f.seek(0)
         
-        # Orateurs ordonnés
-        nodes = tree.xpath('//ns:orateur', namespaces=NS)
-        ordered_speakers = []
-        seen = set()
-        order = 1
-        for n in nodes:
-            nom = n.xpath('./ns:nom/text()', namespaces=NS)
-            id_act = n.xpath('./ns:id/text()', namespaces=NS)
-            n_str = nom[0].replace('\xa0', ' ') if nom else "Inconnu"
-            i_str = id_act[0] if id_act else "N/A"
-            if i_str not in seen:
-                ordered_speakers.append({"ordre": order, "nom": n_str, "id": i_str})
-                seen.add(i_str)
-                order += 1
-
-        stimes = [float(s) for s in tree.xpath('//@stime') if s]
-        duration = (max(stimes) - min(stimes)) / 60 if stimes else 0
-        return {
-            "nb_orateurs": len(ordered_speakers),
-            "orateurs_details": json.dumps(ordered_speakers, ensure_ascii=False),
-            "duree_min": round(duration, 2),
-            "nb_interventions": len(stimes)
-        }
-    except:
-        return {"nb_orateurs": 0, "orateurs_details": "[]", "duree_min": 0, "nb_interventions": 0}
-
-def traiter_dataset_seances():
-    """Génère le dataset enrichi dans processed/."""
-    if not FILE_MANUEL.exists():
-        print(f"❌ {FILE_MANUEL.name} absent.")
-        return False
-    
-    df = pd.read_csv(FILE_MANUEL, sep=';', dtype={'uid': str})
-    df = df.loc[:, ~df.columns.str.contains('^Unnamed')]
-    
-    results = [extraire_donnees_seance(uid) for uid in df['uid']]
-    df_enriched = pd.concat([df, pd.DataFrame(results)], axis=1)
-    df_enriched.to_csv(FILE_DATASET_FINAL, index=False, sep=';', encoding='utf-8-sig')
-    print(f"✨ Dataset final généré.")
-    return True
-
+        reader = csv.reader(f, delimiter=sep)
+        header = next(reader)
+        
+        col_uid = -1
+        col_url = -1
+        
+        for i, col in enumerate(header):
+            col_clean = col.strip().lower()
+            if 'uid' in col_clean:
+                col_uid = i
+            elif any(mot in col_clean for mot in ['url', 'lien', 'video', 'vidéo']):
+                col_url = i
+                
+        if col_uid == -1:
+            raise ValueError("La colonne 'uid' est introuvable dans le CSV.")
+            
+        for row in reader:
+            if len(row) > col_uid:
+                uid = row[col_uid].strip()
+                url = row[col_url].strip() if col_url != -1 and len(row) > col_url else ""
+                if uid:
+                    metadata.append({'uid': uid, 'url': url})
+    return metadata
 # ==========================================
-# 3. FONCTION DE TÉLÉCHARGEMENT AUDIO
+# 4. (MAIN)
 # ==========================================
 
-def telecharger_audio_depuis_dataset():
-    """Parcourt le dataset final et télécharge les WAV."""
-    if not FILE_DATASET_FINAL.exists():
-        print("❌ Dataset introuvable pour le téléchargement.")
-        return
-
-    df = pd.read_csv(FILE_DATASET_FINAL, sep=';')
-    df_valid = df[df['url_vidéo'].notna()]
-
-    for _, row in df_valid.iterrows():
-        uid = row['uid']
-        url = row['url_vidéo']
-        dest = AUDIO_RAW_DIR / f"{uid}.wav"
-
-        if dest.exists():
-            continue
-
-        print(f"📥 Téléchargement : {uid}")
-        ydl_opts = {
-            'format': 'bestaudio/best',
-            'postprocessors': [{'key': 'FFmpegExtractAudio','preferredcodec': 'wav'}],
-            'postprocessor_args': ['-ar', '16000', '-ac', '1'],
-            'outtmpl': str(AUDIO_RAW_DIR / uid),
-            'quiet': True,
-        }
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
-        except Exception as e:
-            print(f"❌ Erreur {uid}: {e}")
-
 # ==========================================
-# 4. POINT D'ENTRÉE (MAIN)
+# 4. LE CŒUR DU PROGRAMME (MAIN)
 # ==========================================
-
 def main():
-    print("=== DÉMARRAGE DU PIPELINE ===")
+    print("=== DÉMARRAGE DU PIPELINE COMPLET ===")
+    
+    # 1. Création de l'arborescence
     initialisation_environnement()
-    recuperer_referentiel_deputes()
     
-    if traiter_dataset_seances():
-        telecharger_audio_depuis_dataset()
+    # 2. Téléchargement et enrichissement des données
+    download_raw_deputes()
+    enrich_dataset_with_ordered_speakers()
+    print("✅ Base de données enrichie et prête.")
     
-    print("=== PIPELINE TERMINÉ ===")
+    if FILE_DATASET_FINAL.exists():
+        try:
+            metadata = get_metadata_safely(FILE_DATASET_FINAL)
+        except Exception as e:
+            print(f"❌ Erreur lors de la lecture du CSV : {e}")
+            return
+            
+        nb_videos = min(10, len(metadata))
+        print(f"\n🚀 Lancement du traitement en chaîne pour {nb_videos} vidéos...")
+        uids_traites = []
+        
+        # 3. Boucle principale
+        for i in range(nb_videos):
+            uid = metadata[i]['uid']
+            url = metadata[i]['url']
+            uids_traites.append(uid)
+            
+            chemin_sortie = AUDIO_RAW_DIR / f"{uid}.wav"
+            
+            print(f"\n" + "="*60)
+            print(f"🎬 TRAITEMENT VIDÉO {i+1}/{nb_videos} | Séance : {uid}")
+            if url: print(f"🔗 Lien trouvé : {url}")
+            print("="*60)
+            
+            try:
+                # --- ÉTAPE A : TÉLÉCHARGEMENT ---
+                if not chemin_sortie.exists(): # Évite de re-télécharger si ça a déjà planté après
+                    if url:
+                        download_single_wav(url, chemin_sortie)
+                    else:
+                        print(f"⚠️ Aucun lien trouvé pour {uid}, impossible de télécharger.")
+                        continue
+                else:
+                    print(f"✅ Audio déjà présent : {uid}.wav")
+                
+                # --- ÉTAPE B : EXTRACTION DES TIMESTAMPS XML ---
+                print(f"📜 Récupération des données XML...")
+                segments = extract_timestamps_from_xml(uid)
+                
+                if not segments:
+                    print(f"⚠️ Aucun locuteur trouvé pour {uid}, passage à la suite...")
+                    continue
+                
+                # --- ÉTAPE C : SEGMENTATION AUDIO ---
+                print(f"✂️ Découpage de l'audio en cours...")
+                process_audio_to_chunks(uid, segments)
+                
+            except Exception as e:
+                print(f"⚠️ Erreur critique sur la vidéo {uid} : {e}")
+                print("➡️ Passage à la vidéo suivante...")
+                continue
+        
+        # 4. Construction finale du Dataset pour SincNet
+        build_sincnet_dataset()
+        
+    else:
+        print(f"❌ Le fichier {FILE_DATASET_FINAL} est introuvable !")
+            
+    print("=== 🎉 PIPELINE TOTALEMENT TERMINÉ ! ===")
 
 if __name__ == "__main__":
     main()
