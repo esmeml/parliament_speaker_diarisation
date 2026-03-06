@@ -65,6 +65,6 @@ def run_unit_test(nb_ligne=0):
     else:
         print(f"\n❌ TEST ÉCHOUÉ : Vérifie ta connexion ou l'installation de FFmpeg.")
 
-if __name__ == "__main__":
-    run_unit_test(1)
+#if __name__ == "__main__":
+ #   run_unit_test(1)
 
